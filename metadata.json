@@ -2,5 +2,7 @@
   "name": "Bidakara Pricing & Revenue Management System",
   "description": "Sistem manajemen pricing dinamis (BAR by Occupancy), kalkulator OTA Rate Parity, dan analisis margin profit berbasis data pasar serta tren permintaan untuk divisi E-Commerce Online Distribution Bidakara Hospitality.",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import type {
   OtaChannelInput,
   OtaParityResult,
+  OtaSubMode,
+  RoomTypeConfig,
   RoundingMode,
 } from '../types/pricing';
 import {
@@ -11,12 +13,15 @@ import {
   MIN_DIRECT_DISCOUNT_PCT,
   validateNumberInput,
 } from '../utils/pricingEngine';
+import { NetReceiveCalculatorView } from './NetReceiveCalculatorView';
 
 interface OtaParityModuleProps {
   publishRate: number;
   onChangePublishRate: (rate: number) => void;
   activeBarRate: number;
   activeRoomLabel: string;
+  occupancyPct: number;
+  roomTypes: RoomTypeConfig[];
   directDiscountPct: number;
   onChangeDirectDiscount: (pct: number) => void;
   roundingMode: RoundingMode;
@@ -27,6 +32,7 @@ interface OtaParityModuleProps {
   onRemoveOtaChannel: (channelId: string) => void;
   parityResult: OtaParityResult;
   onSyncFromActiveBar: () => void;
+  onNotify?: (message: string) => void;
 }
 
 export const OtaParityModule: React.FC<OtaParityModuleProps> = ({
@@ -34,6 +40,8 @@ export const OtaParityModule: React.FC<OtaParityModuleProps> = ({
   onChangePublishRate,
   activeBarRate,
   activeRoomLabel,
+  occupancyPct,
+  roomTypes,
   directDiscountPct,
   onChangeDirectDiscount,
   roundingMode,
@@ -44,7 +52,9 @@ export const OtaParityModule: React.FC<OtaParityModuleProps> = ({
   onRemoveOtaChannel,
   parityResult,
   onSyncFromActiveBar,
+  onNotify,
 }) => {
+  const [subMode, setSubMode] = useState<OtaSubMode>('parity');
   const [publishInput, setPublishInput] = useState<string>(String(publishRate));
   const [publishError, setPublishError] = useState<string | null>(null);
 
@@ -156,17 +166,70 @@ export const OtaParityModule: React.FC<OtaParityModuleProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onSyncFromActiveBar}
-          className="px-4 py-2.5 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          🔄 Sinkron dari BAR Aktif ({formatIDR(activeBarRate)})
-        </button>
+        {subMode === 'parity' && (
+          <button
+            type="button"
+            onClick={onSyncFromActiveBar}
+            className="px-4 py-2.5 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            🔄 Sinkron dari BAR Aktif ({formatIDR(activeBarRate)})
+          </button>
+        )}
       </section>
 
-      {/* Panel Input Utama: Publish Rate, Pembulatan, dan Diskon Direct Web */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      {/* Segmented Switcher 2 Sub-Mode */}
+      <nav
+        aria-label="Sub-Mode Kalkulator OTA Parity"
+        className="bg-white border border-slate-200 rounded-lg p-1.5 inline-flex flex-wrap gap-1.5 w-full sm:w-auto"
+      >
+        <button
+          type="button"
+          onClick={() => setSubMode('parity')}
+          aria-pressed={subMode === 'parity'}
+          className={`flex-1 sm:flex-none px-4 py-2.5 text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+            subMode === 'parity'
+              ? 'bg-red-700 text-white'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          ⚖️ Multi-OTA Rate Parity
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubMode('net-receive')}
+          aria-pressed={subMode === 'net-receive'}
+          className={`flex-1 sm:flex-none px-4 py-2.5 text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+            subMode === 'net-receive'
+              ? 'bg-red-700 text-white'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          🧮 Net Receive, Promo Stacking & Reverse Markup
+        </button>
+      </nav>
+
+      {subMode === 'net-receive' ? (
+        <NetReceiveCalculatorView
+          activeBarRate={activeBarRate}
+          activeRoomLabel={activeRoomLabel}
+          occupancyPct={occupancyPct}
+          roomTypes={roomTypes}
+          directDiscountPct={directDiscountPct}
+          roundingMode={roundingMode}
+          onChangeRoundingMode={onChangeRoundingMode}
+          onApplyPublicBarToParity={(publicBarNett) => {
+            onChangePublishRate(publicBarNett);
+            setSubMode('parity');
+            onNotify?.(
+              `Public BAR (${formatIDR(publicBarNett)}) diterapkan ke Multi-OTA Rate Parity.`
+            );
+          }}
+          onNotify={onNotify}
+        />
+      ) : (
+        <>
+          {/* Panel Input Utama: Publish Rate, Pembulatan, dan Diskon Direct Web */}
+          <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-6 space-y-5">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
             <div>
@@ -573,6 +636,8 @@ export const OtaParityModule: React.FC<OtaParityModuleProps> = ({
           </span>
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 };

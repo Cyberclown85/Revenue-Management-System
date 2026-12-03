@@ -1,4 +1,4 @@
-export type ModuleTab = 'bar' | 'ota' | 'profit' | 'summary';
+export type ModuleTab = 'bar' | 'ota' | 'profit' | 'summary' | 'cloud';
 
 export type RoundingMode = 'none' | '1000' | '5000';
 
@@ -198,3 +198,135 @@ export interface NumericValidationResult {
   value: number | null;
   error: string | null;
 }
+
+export type OtaSubMode = 'parity' | 'net-receive';
+
+export type NetReceiveCalcMode = 'forward' | 'reverse-net' | 'reverse-guest';
+
+export type ReverseTargetScenario =
+  | 'normal'
+  | 'single'
+  | 'stacked'
+  | 'booster-stacked';
+
+export type NetReceiveScenarioId = 'direct' | ReverseTargetScenario;
+
+export interface NetReceiveRoomInput {
+  id: string;
+  code: string;
+  name: string;
+  /** Base BAR (++) sebelum Pajak & Service untuk tipe kamar ini */
+  baseBarPlusPlus: number;
+}
+
+export interface NetReceiveInput {
+  calcMode: NetReceiveCalcMode;
+  /** Digunakan pada mode 'forward' (IDR, sebelum Service Charge & PB1) */
+  baseBarPlusPlus: number;
+  /** Digunakan pada mode 'reverse-net' (Target kas bersih hotel dalam IDR Nett) */
+  targetNetReceive: number;
+  /** Digunakan pada mode 'reverse-guest' (Target harga jual tampil ke tamu dalam IDR Nett) */
+  targetGuestDisplay: number;
+  /** Skenario OTA yang menjadi fokus KPI utama & acuan hitung balik Reverse Markup */
+  activeScenario: ReverseTargetScenario;
+  /** Service Charge (%) — default operasional Indonesia 10% */
+  serviceChargePct: number;
+  /** Pajak Daerah / PB1 (%) — default operasional Indonesia 11% */
+  pb1TaxPct: number;
+  /** Promo 1 (Early Bird / Basic Campaign %) */
+  promo1Pct: number;
+  /** Promo 2 (Mobile / VIP Member %) */
+  promo2Pct: number;
+  /** Promo 3 (Flash Sale / Special Event %) */
+  promo3Pct: number;
+  /** Komisi Dasar OTA (%). Null bila belum diinput user (tidak diasumsikan). */
+  baseCommissionPct: number | null;
+  /** Tambahan Komisi Program Booster / Visibilitas (+% di atas komisi dasar). Null bila belum diinput. */
+  boosterAddonPct: number | null;
+  /** Batas Minimum Floor Rate Hotel (Nett IDR) untuk guardrail profitabilitas. Null bila kosong. */
+  floorRateNett: number | null;
+  /** Diskon Direct Website (5% - 10%, default 7%) */
+  directDiscountPct: number;
+  /** Preferensi pembulatan harga */
+  roundingMode: RoundingMode;
+}
+
+export interface NetReceiveScenarioRow {
+  id: NetReceiveScenarioId;
+  label: string;
+  shortLabel: string;
+  isDirect: boolean;
+  /** Warna solid flat untuk visualisasi chart (tanpa gradient) */
+  solidColor: string;
+  /** Keterangan promo yang aktif di skenario ini */
+  promoSummary: string;
+  /** Total diskon efektif dari Public BAR (Nett) dalam persen */
+  effectiveDiscountPct: number;
+  /** Harga Jual Tampil ke Tamu (Nett IDR) */
+  guestDisplayNett: number;
+  /** Persentase komisi efektif (null jika komisi OTA belum diinput) */
+  commissionPct: number | null;
+  /** Nominal potongan komisi OTA dalam IDR (null jika komisi belum diinput) */
+  commissionRp: number | null;
+  /** Final Net Receive yang diterima hotel (Nett IDR, sebelum setor pajak/service) */
+  finalNetReceiveNett: number | null;
+  /** Kewajiban setor Pajak & Service ke negara/karyawan (IDR) */
+  taxServicePayableRp: number | null;
+  /** True Room Revenue (++) murni kamar setelah mengeluarkan Pajak & Service */
+  trueRoomRevenuePlusPlus: number | null;
+  /** Persentase Yield Efektif dibanding Public BAR (Nett) */
+  effectiveYieldPct: number | null;
+  /** Selisih Final Net Receive terhadap Floor Rate Nett (positif = surplus, negatif = defisit) */
+  floorDiffRp: number | null;
+  /** Status kepatuhan terhadap Floor Rate */
+  floorStatus: 'safe' | 'below-floor' | 'no-floor' | 'incomplete';
+}
+
+export interface NetReceiveRoomRow {
+  id: string;
+  code: string;
+  name: string;
+  baseBarPlusPlus: number;
+  publicBarNett: number;
+  guestDisplayNett: number;
+  commissionRp: number | null;
+  finalNetReceiveNett: number | null;
+  trueRoomRevenuePlusPlus: number | null;
+  effectiveYieldPct: number | null;
+  floorStatus: 'safe' | 'below-floor' | 'no-floor' | 'incomplete';
+}
+
+export interface NetReceiveResult {
+  calcMode: NetReceiveCalcMode;
+  activeScenario: ReverseTargetScenario;
+  /** True apabila skenario/mode saat ini valid untuk dihitung penuh */
+  isReverseReady: boolean;
+  /** Pesan informasi/validasi apabila reverse membutuhkan input komisi atau batas tak valid */
+  statusMessage: string | null;
+  /** Total persentase Pajak & Service secara aditif (SC% + PB1%) */
+  totalTaxServicePct: number;
+  /** Pengali Pajak & Service (1 + totalTaxServicePct / 100) */
+  taxMultiplier: number;
+  /** Faktor sisa harga setelah promo stacking multiplikatif (1-d1)(1-d2)(1-d3) */
+  stackedFactor: number;
+  /** Total diskon efektif promo stacking multiplikatif dalam % */
+  effectiveStackingDiscountPct: number;
+  /** Base BAR (++) efektif (hasil input langsung pada Forward, atau hasil hitung balik pada Reverse) */
+  effectiveBaseBarPlusPlus: number;
+  /** Nominal Pajak & Service pada Public BAR */
+  publicBarTaxServiceRp: number;
+  /** Public BAR (Nett) = Base BAR (++) × (1 + (SC% + PB1%)/100) */
+  publicBarNett: number;
+  /** Total Komisi Booster Efektif = Komisi Dasar + Tambahan Booster (null jika salah satu kosong) */
+  boosterEffectiveCommissionPct: number | null;
+  /** Baris skenario aktif yang dipakai sebagai KPI utama */
+  highlightedScenario: NetReceiveScenarioRow;
+  /** 5 skenario perbandingan lengkap (Direct Web, Normal, Single, Stacked, Booster+Stacked) */
+  scenarios: NetReceiveScenarioRow[];
+  /** Perhitungan otomatis seluruh tipe kamar + Rata-Rata Portfolio */
+  roomRows: NetReceiveRoomRow[];
+  portfolioAverage: NetReceiveRoomRow | null;
+  /** Jejak rumus audit terbuka untuk verifikasi manual tim finance/revenue */
+  auditSteps: Array<{ step: string; formula: string; result: string }>;
+}
+

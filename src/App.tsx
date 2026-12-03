@@ -1,8 +1,25 @@
-import { useEffect, useMemo, useState } from 'react';
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { BarPricingModule } from './components/BarPricingModule';
+import { CloudScenariosModule } from './components/CloudScenariosModule';
 import { ExecutiveSummaryModule } from './components/ExecutiveSummaryModule';
 import { OtaParityModule } from './components/OtaParityModule';
 import { ProfitMarketModule } from './components/ProfitMarketModule';
+import { auth, googleProvider } from './firebase';
+import {
+  createPricingScenario,
+  deletePricingScenario,
+  ensureUserAccountAndProfile,
+  saveWorkspaceToCloud,
+  subscribeToScenarios,
+  subscribeToWorkspace,
+  updateScenarioStatus,
+} from './services/pricingFirestoreService';
 import type {
   CostAndMarketInput,
   ModuleTab,
@@ -10,6 +27,7 @@ import type {
   RoomTypeConfig,
   RoundingMode,
 } from './types/pricing';
+import type { SavedPricingScenario } from './utils/firestoreSanitizer';
 import {
   calculateCumulativeBarTiers,
   calculateOtaParity,
@@ -34,7 +52,7 @@ const NAV_ITEMS: Array<{ id: ModuleTab; icon: string; label: string; shortDesc: 
     id: 'ota',
     icon: '⚖️',
     label: 'Kalkulator OTA Parity',
-    shortDesc: 'Rate Parity & Direct Web',
+    shortDesc: 'Parity, Net Receive & Reverse',
   },
   {
     id: 'profit',
@@ -47,6 +65,12 @@ const NAV_ITEMS: Array<{ id: ModuleTab; icon: string; label: string; shortDesc: 
     icon: '📋',
     label: 'Ringkasan & Ekspor',
     shortDesc: 'Matriks Kamar & CSV',
+  },
+  {
+    id: 'cloud',
+    icon: '☁️',
+    label: 'Skenario Cloud',
+    shortDesc: 'Simpan & Audit Firestore',
   },
 ];
 
@@ -68,19 +92,123 @@ export default function App() {
   // State Modul 3: Cost Structure, Market CompSet & Demand Trends
   const [marketInput, setMarketInput] = useState<CostAndMarketInput>(INITIAL_COST_MARKET_INPUT);
 
+  // State Firebase Auth & Firestore Cloud Sync
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [userAccountReady, setUserAccountReady] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [firestoreError, setFirestoreError] = useState<Error | null>(null);
+  const [workspaceExists, setWorkspaceExists] = useState<boolean>(false);
+  const [lastWorkspaceSavedMs, setLastWorkspaceSavedMs] = useState<number | null>(null);
+  const [scenarios, setScenarios] = useState<SavedPricingScenario[]>([]);
+  const [scenariosLoading, setScenariosLoading] = useState<boolean>(false);
+  const [cloudBusy, setCloudBusy] = useState<boolean>(false);
+  const hydratedWorkspaceForUidRef = useRef<string | null>(null);
+
   // Notifikasi singkat saat sinkronisasi / ekspor berhasil
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  // Propagasi Firestore permission/fatal errors ke ErrorBoundary
+  if (firestoreError) {
+    throw firestoreError;
+  }
 
   // Pastikan setiap perpindahan modul selalu dimulai dari bagian atas layar
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, [activeTab]);
 
+  // Pantau status autentikasi Firebase
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      setAuthError(null);
+
+      if (!nextUser) {
+        setUserAccountReady(false);
+        setWorkspaceExists(false);
+        setLastWorkspaceSavedMs(null);
+        setScenarios([]);
+        hydratedWorkspaceForUidRef.current = null;
+        return;
+      }
+
+      try {
+        await ensureUserAccountAndProfile(nextUser);
+        setUserAccountReady(true);
+      } catch (err) {
+        setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  // Pasang listener Firestore HANYA setelah auth siap & user terautentikasi
+  useEffect(() => {
+    if (!authReady || !user || !userAccountReady) {
+      return;
+    }
+
+    setScenariosLoading(true);
+
+    const unsubWorkspace = subscribeToWorkspace(
+      user.uid,
+      (cloudData) => {
+        if (!cloudData) {
+          setWorkspaceExists(false);
+          setLastWorkspaceSavedMs(null);
+          return;
+        }
+        setWorkspaceExists(true);
+        setLastWorkspaceSavedMs(cloudData.updatedAtMs);
+
+        // Hidrasi state awal 1x saat login agar tidak menimpa input user yang sedang diketik
+        if (hydratedWorkspaceForUidRef.current !== user.uid) {
+          hydratedWorkspaceForUidRef.current = user.uid;
+          if (cloudData.roomTypes.length > 0) {
+            setRoomTypes(cloudData.roomTypes);
+          }
+          if (cloudData.selectedRoomId) {
+            setSelectedRoomId(cloudData.selectedRoomId);
+          }
+          setOccupancyPct(cloudData.occupancyPct);
+          setPublishRate(cloudData.publishRate);
+          setDirectDiscountPct(cloudData.directDiscountPct);
+          setRoundingMode(cloudData.roundingMode);
+          setOtaChannels(cloudData.otaChannels);
+          if (cloudData.marketInput) {
+            setMarketInput(cloudData.marketInput);
+          }
+        }
+      },
+      (err) => setFirestoreError(err)
+    );
+
+    const unsubScenarios = subscribeToScenarios(
+      user.uid,
+      (items) => {
+        setScenarios(items);
+        setScenariosLoading(false);
+      },
+      (err) => {
+        setScenariosLoading(false);
+        setFirestoreError(err);
+      }
+    );
+
+    return () => {
+      unsubWorkspace();
+      unsubScenarios();
+    };
+  }, [authReady, user, userAccountReady]);
+
   const triggerNotice = (message: string) => {
     setActionNotice(message);
     window.setTimeout(() => {
       setActionNotice((current) => (current === message ? null : current));
-    }, 4000);
+    }, 4500);
   };
 
   const selectedRoom = useMemo(
@@ -143,6 +271,138 @@ export default function App() {
     ]
   );
 
+  // Handlers Autentikasi Google
+  const handleSignInWithGoogle = async () => {
+    setAuthError(null);
+    try {
+      await signInWithPopup(auth, googleProvider);
+      triggerNotice('Berhasil masuk dengan akun Google. Penyimpanan cloud Firestore aktif.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal masuk dengan Google.';
+      if (!msg.includes('popup-closed-by-user')) {
+        setAuthError(`Gagal autentikasi Google: ${msg}`);
+      }
+    }
+  };
+
+  const handleSignOut = async () => {
+    setAuthError(null);
+    try {
+      await signOut(auth);
+      triggerNotice('Anda telah keluar dari sesi cloud.');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Gagal keluar.');
+    }
+  };
+
+  // Handlers Cloud Firestore
+  const handleSaveWorkspaceToCloud = async () => {
+    if (!user || !userAccountReady) return;
+    setCloudBusy(true);
+    try {
+      await saveWorkspaceToCloud(user.uid, workspaceExists, {
+        selectedRoomId: selectedRoom.id,
+        occupancyPct,
+        publishRate,
+        directDiscountPct,
+        roundingMode,
+        roomTypes,
+        otaChannels,
+        marketInput,
+      });
+      triggerNotice('Workspace aktif berhasil disimpan ke Firebase Firestore.');
+    } catch (err) {
+      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const handleCreateScenario = async (title: string, notes: string) => {
+    if (!user || !userAccountReady) return;
+    setCloudBusy(true);
+    try {
+      await createPricingScenario(user.uid, {
+        title,
+        notes,
+        roomName: selectedRoom.name,
+        roomCode: selectedRoom.code,
+        baseRate: selectedRoom.baseRate,
+        occupancyPct,
+        activeTierLabel: activeBarTier.label,
+        barRate: activeBarTier.rate,
+        publishRate: parityResult.publishRateFinal,
+        directWebRate: parityResult.directRateSelected,
+        directDiscountPct,
+        roundingMode,
+        appliedDemandAdjustmentPct: marketInput.marketDemandAdjustmentPct,
+        selectedRoomId: selectedRoom.id,
+        roomTypes,
+        otaChannels,
+        marketInput,
+      });
+      triggerNotice(`Skenario "${title}" berhasil disimpan ke Firestore.`);
+    } catch (err) {
+      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const handleLoadScenario = (scenario: SavedPricingScenario) => {
+    if (scenario.snapshotPayload?.roomTypes?.length > 0) {
+      setRoomTypes(scenario.snapshotPayload.roomTypes);
+    }
+    if (scenario.snapshotPayload?.selectedRoomId) {
+      setSelectedRoomId(scenario.snapshotPayload.selectedRoomId);
+    }
+    setOccupancyPct(scenario.occupancyPct);
+    setPublishRate(scenario.publishRate);
+    setDirectDiscountPct(scenario.directDiscountPct);
+    setRoundingMode(scenario.roundingMode);
+    if (scenario.snapshotPayload?.otaChannels) {
+      setOtaChannels(scenario.snapshotPayload.otaChannels);
+    }
+    if (scenario.snapshotPayload?.marketInput) {
+      setMarketInput(scenario.snapshotPayload.marketInput);
+    }
+    setActiveTab('bar');
+    triggerNotice(`Skenario "${scenario.title}" berhasil dimuat ke kalkulator.`);
+  };
+
+  const handleTransitionScenarioStatus = async (
+    scenarioId: string,
+    status: 'approved' | 'archived'
+  ) => {
+    if (!user || !userAccountReady) return;
+    setCloudBusy(true);
+    try {
+      await updateScenarioStatus(user.uid, scenarioId, status);
+      triggerNotice(
+        status === 'approved'
+          ? 'Status skenario diperbarui menjadi Approved.'
+          : 'Skenario diarsipkan dan dikunci permanen.'
+      );
+    } catch (err) {
+      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const handleDeleteScenario = async (scenarioId: string) => {
+    if (!user || !userAccountReady) return;
+    setCloudBusy(true);
+    try {
+      await deletePricingScenario(user.uid, scenarioId);
+      triggerNotice('Skenario berhasil dihapus dari Firestore.');
+    } catch (err) {
+      setFirestoreError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
   // Handlers Modul 1
   const handleUpdateRoomBaseRate = (roomId: string, newBaseRate: number) => {
     setRoomTypes((prev) =>
@@ -193,7 +453,6 @@ export default function App() {
 
   // Handlers Modul 3
   const handleLoadSimulationExample = () => {
-    // Contoh simulasi eksplisit hanya saat user klik tombol "Muat Simulasi Contoh"
     setOtaChannels((prev) =>
       prev.map((ch) => {
         if (ch.id === 'traveloka') return { ...ch, commissionPct: 18 };
@@ -316,7 +575,54 @@ export default function App() {
           })}
         </nav>
 
-        {/* Ringkasan Parameter Kerja di Sidebar Bawah (data riil state aplikasi) */}
+        {/* Panel Akun Google & Sinkronisasi Cloud */}
+        <div className="px-4 py-3.5 border-t border-slate-800 text-xs space-y-2.5 bg-slate-900">
+          {!user ? (
+            <>
+              <p className="text-slate-400 leading-snug">
+                Masuk dengan Google untuk menyimpan workspace & skenario ke Firestore.
+              </p>
+              <button
+                type="button"
+                disabled={!authReady}
+                onClick={() => void handleSignInWithGoogle()}
+                className="w-full px-3 py-2 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+              >
+                🔑 Masuk dengan Google
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="min-w-0">
+                <p className="font-semibold text-white truncate" title={user.displayName || user.email || ''}>
+                  👤 {user.displayName || 'Akun Google'}
+                </p>
+                <p className="text-[11px] text-slate-400 truncate" title={user.email || ''}>
+                  {user.email}
+                </p>
+              </div>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  disabled={cloudBusy || !userAccountReady}
+                  onClick={() => void handleSaveWorkspaceToCloud()}
+                  className="flex-1 px-2.5 py-1.5 text-[11px] font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  ☁️ Simpan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="px-2.5 py-1.5 text-[11px] font-medium text-slate-300 bg-slate-800 hover:bg-slate-700 rounded transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  🚪 Keluar
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Ringkasan Parameter Kerja di Sidebar Bawah */}
         <div className="p-4 border-t border-slate-800 text-xs space-y-2 bg-slate-950">
           <p className="font-semibold text-slate-300">Konteks Aktif</p>
           <div className="flex justify-between text-slate-400">
@@ -453,6 +759,8 @@ export default function App() {
               onChangePublishRate={setPublishRate}
               activeBarRate={activeBarTier.rate}
               activeRoomLabel={`${selectedRoom.code} · ${activeBarTier.label}`}
+              occupancyPct={occupancyPct}
+              roomTypes={roomTypes}
               directDiscountPct={directDiscountPct}
               onChangeDirectDiscount={setDirectDiscountPct}
               roundingMode={roundingMode}
@@ -468,6 +776,7 @@ export default function App() {
                   `Publish Rate disinkronkan ke BAR aktif ${formatIDR(activeBarTier.rate)}.`
                 );
               }}
+              onNotify={triggerNotice}
             />
           )}
 
@@ -494,6 +803,35 @@ export default function App() {
               otaChannels={otaChannels}
               marketInput={marketInput}
               onExportCsv={handleExportCsv}
+            />
+          )}
+
+          {activeTab === 'cloud' && (
+            <CloudScenariosModule
+              user={user}
+              authLoading={!authReady}
+              authError={authError}
+              onSignInWithGoogle={() => void handleSignInWithGoogle()}
+              onSignOut={() => void handleSignOut()}
+              scenarios={scenarios}
+              scenariosLoading={scenariosLoading}
+              cloudBusy={cloudBusy}
+              lastWorkspaceSavedMs={lastWorkspaceSavedMs}
+              activeSummary={{
+                roomName: selectedRoom.name,
+                roomCode: selectedRoom.code,
+                occupancyPct,
+                activeTierLabel: activeBarTier.label,
+                barRate: activeBarTier.rate,
+                publishRate: parityResult.publishRateFinal,
+                directWebRate: parityResult.directRateSelected,
+                appliedDemandAdjustmentPct: marketInput.marketDemandAdjustmentPct,
+              }}
+              onSaveWorkspace={handleSaveWorkspaceToCloud}
+              onCreateScenario={handleCreateScenario}
+              onLoadScenario={handleLoadScenario}
+              onTransitionStatus={handleTransitionScenarioStatus}
+              onDeleteScenario={handleDeleteScenario}
             />
           )}
         </main>

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   calculateCumulativeBarTiers,
+  calculateNetReceiveAndReverseMarkup,
   calculateOtaParity,
   calculateProfitAndMarketMetrics,
   calculateSuggestedDemandAdjustment,
@@ -10,6 +11,8 @@ import {
   generateExecutiveCsv,
   getActiveBarTier,
   INITIAL_COST_MARKET_INPUT,
+  INITIAL_NET_RECEIVE_INPUT,
+  REFERENCE_NET_RECEIVE_EXAMPLE,
   roundCurrency,
   validateNumberInput,
 } from './pricingEngine';
@@ -196,3 +199,143 @@ test('Saran penyesuaian demand dan ekspor CSV menghasilkan output valid', () => 
   assert.ok(csv.includes('Superior Room'));
   assert.ok(csv.includes('468000'));
 });
+
+test('Net Receive Forward Mode cocok presisi dengan angka audit referensi Bidakara', () => {
+  const result = calculateNetReceiveAndReverseMarkup(
+    REFERENCE_NET_RECEIVE_EXAMPLE,
+    [
+      { id: 'sup', code: 'SUP', name: 'Superior Room', baseBarPlusPlus: 457_829 },
+      { id: 'dlx', code: 'DLX', name: 'Deluxe Room', baseBarPlusPlus: 600_000 },
+      { id: 'exe', code: 'EXE', name: 'Executive Room', baseBarPlusPlus: 850_000 },
+      { id: 'sui', code: 'SUI', name: 'Suite Room', baseBarPlusPlus: 1_250_000 },
+    ]
+  );
+
+  // Pajak & Service aditif 10% + 11% = 21%
+  assert.equal(result.totalTaxServicePct, 21);
+  assert.equal(result.publicBarNett, 553_973);
+  assert.equal(result.publicBarTaxServiceRp, 96_144);
+
+  // Promo stacking multiplikatif 10% x 15% x 5% -> 27.325%
+  assert.ok(Math.abs(result.effectiveStackingDiscountPct - 27.325) < 0.001);
+
+  // Skenario aktif (OTA Stacked Promo)
+  const stacked = result.highlightedScenario;
+  assert.equal(stacked.id, 'stacked');
+  assert.equal(stacked.guestDisplayNett, 402_600);
+  assert.equal(stacked.commissionPct, 18);
+  assert.equal(stacked.commissionRp, 72_468);
+  assert.equal(stacked.finalNetReceiveNett, 330_132);
+  assert.equal(stacked.trueRoomRevenuePlusPlus, 272_836);
+  assert.equal(stacked.taxServicePayableRp, 57_296);
+  assert.ok(
+    stacked.effectiveYieldPct !== null &&
+      Math.abs(stacked.effectiveYieldPct - 59.5935) < 0.05
+  );
+  // Floor rate guardrail Rp350.000 -> defisit -Rp19.868
+  assert.equal(stacked.floorStatus, 'below-floor');
+  assert.equal(stacked.floorDiffRp, -19_868);
+
+  // Verifikasi 5 skenario perbandingan
+  assert.equal(result.scenarios.length, 5);
+
+  // Skenario 1: Direct Website diskon 7%, komisi 0%, lebih murah dari OTA BAR Normal
+  const direct = result.scenarios[0];
+  assert.equal(direct.isDirect, true);
+  assert.equal(direct.commissionPct, 0);
+  assert.equal(direct.commissionRp, 0);
+  assert.equal(direct.guestDisplayNett, Math.round(553_973 * 0.93));
+  assert.ok(direct.guestDisplayNett < result.publicBarNett);
+  assert.equal(direct.finalNetReceiveNett, direct.guestDisplayNett);
+  assert.equal(direct.floorStatus, 'safe');
+
+  // Skenario 5: Booster aditif (18% + 3% = 21%)
+  const booster = result.scenarios[4];
+  assert.equal(booster.id, 'booster-stacked');
+  assert.equal(result.boosterEffectiveCommissionPct, 21);
+  assert.equal(booster.commissionPct, 21);
+  assert.equal(booster.commissionRp, Math.round(402_600 * 0.21));
+  assert.equal(booster.finalNetReceiveNett, 402_600 - Math.round(402_600 * 0.21));
+
+  // Multi-tipe kamar + Rata-Rata Portfolio
+  assert.equal(result.roomRows.length, 4);
+  assert.ok(result.portfolioAverage !== null);
+  assert.equal(result.portfolioAverage?.name, 'Rata-Rata Portfolio');
+  assert.equal(
+    result.portfolioAverage?.baseBarPlusPlus,
+    Math.round((457_829 + 600_000 + 850_000 + 1_250_000) / 4)
+  );
+});
+
+test('Reverse Markup dari Target Harga Tampil Tamu & Target Final Net Receive menghasilkan Base BAR ++ presisi', () => {
+  // 1. Reverse dari Target Harga Tampil Tamu Rp402.600 pada Stacked Promo (10/15/5%)
+  const revGuest = calculateNetReceiveAndReverseMarkup({
+    ...REFERENCE_NET_RECEIVE_EXAMPLE,
+    calcMode: 'reverse-guest',
+    targetGuestDisplay: 402_600,
+    activeScenario: 'stacked',
+    roundingMode: 'none',
+  });
+  assert.equal(revGuest.isReverseReady, true);
+  assert.equal(revGuest.effectiveBaseBarPlusPlus, 457_829);
+  assert.equal(revGuest.publicBarNett, 553_973);
+  assert.equal(revGuest.highlightedScenario.guestDisplayNett, 402_600);
+
+  // 2. Reverse dari Target Final Net Receive Rp350.000 pada Stacked Promo (komisi 18%)
+  const revNet = calculateNetReceiveAndReverseMarkup({
+    ...REFERENCE_NET_RECEIVE_EXAMPLE,
+    calcMode: 'reverse-net',
+    targetNetReceive: 350_000,
+    activeScenario: 'stacked',
+    roundingMode: 'none',
+  });
+  assert.equal(revNet.isReverseReady, true);
+  assert.equal(revNet.effectiveBaseBarPlusPlus, 485_382);
+  assert.equal(revNet.publicBarNett, 587_312);
+  assert.equal(revNet.highlightedScenario.finalNetReceiveNett, 350_000);
+  assert.equal(revNet.highlightedScenario.floorStatus, 'safe');
+
+  // 3. Reverse dari Target Net Receive pada Booster + Stacked (komisi 18% + 3% = 21%)
+  const revBooster = calculateNetReceiveAndReverseMarkup({
+    ...REFERENCE_NET_RECEIVE_EXAMPLE,
+    calcMode: 'reverse-net',
+    targetNetReceive: 350_000,
+    activeScenario: 'booster-stacked',
+    roundingMode: 'none',
+  });
+  assert.equal(revBooster.isReverseReady, true);
+  assert.ok(revBooster.effectiveBaseBarPlusPlus > revNet.effectiveBaseBarPlusPlus);
+  assert.ok(
+    revBooster.highlightedScenario.finalNetReceiveNett !== null &&
+      Math.abs(revBooster.highlightedScenario.finalNetReceiveNett - 350_000) <= 5
+  );
+});
+
+test('Net Receive tidak mengasumsikan komisi kosong & memblokir total komisi Booster > 60%', () => {
+  // Komisi kosong (default bersih) -> OTA net receive harus null, Direct tetap terhitung
+  const emptyComm = calculateNetReceiveAndReverseMarkup(INITIAL_NET_RECEIVE_INPUT);
+  assert.equal(emptyComm.scenarios[0].isDirect, true);
+  assert.ok(emptyComm.scenarios[0].finalNetReceiveNett !== null);
+  assert.equal(emptyComm.scenarios[1].finalNetReceiveNett, null);
+  assert.equal(emptyComm.scenarios[4].commissionPct, null);
+
+  // Reverse dari Target Net Receive tanpa komisi dasar -> isReverseReady = false dengan pesan jelas
+  const missingCommReverse = calculateNetReceiveAndReverseMarkup({
+    ...INITIAL_NET_RECEIVE_INPUT,
+    calcMode: 'reverse-net',
+    targetNetReceive: 350_000,
+    activeScenario: 'stacked',
+  });
+  assert.equal(missingCommReverse.isReverseReady, false);
+  assert.ok(missingCommReverse.statusMessage !== null);
+
+  // Total komisi Booster > 60% ditolak secara eksplisit
+  const overMaxBooster = calculateNetReceiveAndReverseMarkup({
+    ...REFERENCE_NET_RECEIVE_EXAMPLE,
+    baseCommissionPct: 45,
+    boosterAddonPct: 20,
+  });
+  assert.equal(overMaxBooster.boosterEffectiveCommissionPct, null);
+  assert.ok(overMaxBooster.statusMessage?.includes('60%'));
+});
+

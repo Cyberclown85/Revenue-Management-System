@@ -8,10 +8,16 @@ import type {
   DayType,
   LocalEventLevel,
   MarketSegment,
+  NetReceiveInput,
+  NetReceiveResult,
+  NetReceiveRoomInput,
+  NetReceiveRoomRow,
+  NetReceiveScenarioRow,
   NumericValidationResult,
   OtaChannelInput,
   OtaParityResult,
   ProfitMarketResult,
+  ReverseTargetScenario,
   RoomTypeConfig,
   RoundingMode,
   SeasonType,
@@ -1187,3 +1193,558 @@ export function generateExecutiveCsv(params: {
 
   return [headers.join(','), ...rows].join('\n');
 }
+
+/**
+ * ============================================================================
+ * LOGIKA TOOL 1B: NET RECEIVE, PROMO STACKING (YCS) & REVERSE MARKUP
+ * ============================================================================
+ * Mengaudit secara transparan alur harga dari Base BAR (++) hingga Final Net
+ * Receive & True Room Revenue (++), serta menyediakan Reverse Markup otomatis:
+ *
+ * 1. Pajak & Service (Aditif sesuai standar operasional hotel Indonesia):
+ *    Total_TaxService% = Service_Charge% + PB1%   (default 10% + 11% = 21%)
+ *    Public_BAR_Nett   = Base_BAR_(++) × (1 + Total_TaxService% / 100)
+ *
+ * 2. Diskon Promo Stacking (WAJIB Multiplikatif, bukan penjumlahan langsung):
+ *    Effective_Factor    = (1 - d1) × (1 - d2) × (1 - d3)
+ *    Effective_Discount% = (1 - Effective_Factor) × 100%
+ *    Guest_Display_Nett  = Public_BAR_Nett × Effective_Factor
+ *
+ * 3. Komisi OTA & Booster (Komisi Booster = Aditif di atas Komisi Dasar):
+ *    Komisi_Booster%   = Komisi_Dasar% + Tambahan_Booster%  (batas maksimal 60%)
+ *    Commission_IDR    = Guest_Display_Nett × (Komisi_Efektif% / 100)
+ *    Final_Net_Receive = Guest_Display_Nett - Commission_IDR
+ *
+ * 4. Pemisahan Kewajiban Pajak & True Room Revenue (++):
+ *    True_Room_Revenue_(++) = Final_Net_Receive / (1 + Total_TaxService% / 100)
+ *    Tax_Service_Payable    = Final_Net_Receive - True_Room_Revenue_(++)
+ *    Effective_Yield%       = (Final_Net_Receive / Public_BAR_Nett) × 100%
+ *
+ * 5. Reverse Markup (Hitung Balik):
+ *    - Dari Target Net Receive:
+ *      Req_Guest_Display = Target_Net / (1 - Komisi_Efektif% / 100)
+ *      Req_Public_BAR    = Req_Guest_Display / Effective_Factor
+ *      Req_Base_BAR_(++) = Req_Public_BAR / (1 + Total_TaxService% / 100)
+ *    - Dari Target Harga Tampil Tamu:
+ *      Req_Public_BAR    = Target_Guest_Display / Effective_Factor
+ *      Req_Base_BAR_(++) = Req_Public_BAR / (1 + Total_TaxService% / 100)
+ */
+export const MAX_EFFECTIVE_COMMISSION_PCT = 60;
+
+/**
+ * State awal bersih Sub-Mode 2:
+ * Komisi dasar, tambahan booster, dan floor rate sengaja dibiarkan null
+ * (tidak diasumsikan diam-diam tanpa input user).
+ */
+export const INITIAL_NET_RECEIVE_INPUT: NetReceiveInput = {
+  calcMode: 'forward',
+  baseBarPlusPlus: 300_000,
+  targetNetReceive: 350_000,
+  targetGuestDisplay: 402_600,
+  activeScenario: 'stacked',
+  serviceChargePct: 10,
+  pb1TaxPct: 11,
+  promo1Pct: 0,
+  promo2Pct: 0,
+  promo3Pct: 0,
+  baseCommissionPct: null,
+  boosterAddonPct: null,
+  floorRateNett: null,
+  directDiscountPct: DEFAULT_DIRECT_DISCOUNT_PCT,
+  roundingMode: '1000',
+};
+
+/**
+ * Contoh referensi audit Bidakara Hospitality (hanya dimuat saat user klik tombol
+ * "Muat Contoh Referensi"):
+ * Base BAR ++ Rp457.829 -> Public BAR Nett Rp553.973 -> Guest Display Rp402.600
+ * -> Komisi 18% Rp72.468 -> Final Net Receive Rp330.132 -> True Revenue ++ Rp272.836
+ * -> Booster +3% (total 21%), Floor Rate Nett Rp350.000.
+ */
+export const REFERENCE_NET_RECEIVE_EXAMPLE: NetReceiveInput = {
+  calcMode: 'forward',
+  baseBarPlusPlus: 457_829,
+  targetNetReceive: 350_000,
+  targetGuestDisplay: 402_600,
+  activeScenario: 'stacked',
+  serviceChargePct: 10,
+  pb1TaxPct: 11,
+  promo1Pct: 10,
+  promo2Pct: 15,
+  promo3Pct: 5,
+  baseCommissionPct: 18,
+  boosterAddonPct: 3,
+  floorRateNett: 350_000,
+  directDiscountPct: DEFAULT_DIRECT_DISCOUNT_PCT,
+  roundingMode: 'none',
+};
+
+export function calculateNetReceiveAndReverseMarkup(
+  input: NetReceiveInput,
+  rooms: NetReceiveRoomInput[] = []
+): NetReceiveResult {
+  // Sanitasi persentase pajak, service, dan promo dalam batas aman
+  const serviceChargePct = Math.max(
+    0,
+    Math.min(50, Number.isFinite(input.serviceChargePct) ? input.serviceChargePct : 0)
+  );
+  const pb1TaxPct = Math.max(
+    0,
+    Math.min(50, Number.isFinite(input.pb1TaxPct) ? input.pb1TaxPct : 0)
+  );
+  const totalTaxServicePct = Math.round((serviceChargePct + pb1TaxPct) * 100) / 100;
+  const taxMultiplier = 1 + totalTaxServicePct / 100;
+
+  const promo1Pct = Math.max(
+    0,
+    Math.min(90, Number.isFinite(input.promo1Pct) ? input.promo1Pct : 0)
+  );
+  const promo2Pct = Math.max(
+    0,
+    Math.min(90, Number.isFinite(input.promo2Pct) ? input.promo2Pct : 0)
+  );
+  const promo3Pct = Math.max(
+    0,
+    Math.min(90, Number.isFinite(input.promo3Pct) ? input.promo3Pct : 0)
+  );
+
+  // Rumus promo stacking multiplikatif: (1 - d1) × (1 - d2) × (1 - d3)
+  const singleFactor = 1 - promo1Pct / 100;
+  const stackedFactor =
+    (1 - promo1Pct / 100) * (1 - promo2Pct / 100) * (1 - promo3Pct / 100);
+  const effectiveStackingDiscountPct = (1 - stackedFactor) * 100;
+
+  const clampedDirectDiscount = Math.max(
+    MIN_DIRECT_DISCOUNT_PCT,
+    Math.min(MAX_DIRECT_DISCOUNT_PCT, input.directDiscountPct)
+  );
+
+  // Validasi komisi dasar OTA dan tambahan Booster (aditif di atas komisi dasar)
+  const hasValidBaseComm =
+    input.baseCommissionPct !== null &&
+    Number.isFinite(input.baseCommissionPct) &&
+    input.baseCommissionPct >= 0 &&
+    input.baseCommissionPct <= MAX_EFFECTIVE_COMMISSION_PCT;
+  const baseComm = hasValidBaseComm ? (input.baseCommissionPct as number) : null;
+
+  const hasValidBoosterAddon =
+    input.boosterAddonPct !== null &&
+    Number.isFinite(input.boosterAddonPct) &&
+    input.boosterAddonPct >= 0 &&
+    input.boosterAddonPct <= MAX_EFFECTIVE_COMMISSION_PCT;
+  const boosterAddon = hasValidBoosterAddon ? (input.boosterAddonPct as number) : null;
+
+  let boosterEffectiveCommissionPct: number | null = null;
+  let statusMessage: string | null = null;
+
+  if (baseComm !== null && boosterAddon !== null) {
+    const combined = Math.round((baseComm + boosterAddon) * 100) / 100;
+    if (combined > MAX_EFFECTIVE_COMMISSION_PCT) {
+      statusMessage = `Total komisi Booster (${formatPct(combined)}) melebihi batas maksimal ${MAX_EFFECTIVE_COMMISSION_PCT}%. Kurangi komisi dasar atau tambahan booster.`;
+      boosterEffectiveCommissionPct = null;
+    } else {
+      boosterEffectiveCommissionPct = combined;
+    }
+  }
+
+  const floorRateNett =
+    input.floorRateNett !== null &&
+    Number.isFinite(input.floorRateNett) &&
+    input.floorRateNett > 0
+      ? Math.round(input.floorRateNett)
+      : null;
+
+  const getScenarioFactor = (scenario: ReverseTargetScenario): number => {
+    if (scenario === 'normal') return 1;
+    if (scenario === 'single') return singleFactor;
+    return stackedFactor;
+  };
+
+  const getScenarioCommissionPct = (
+    scenario: ReverseTargetScenario
+  ): number | null => {
+    if (scenario === 'booster-stacked') return boosterEffectiveCommissionPct;
+    return baseComm;
+  };
+
+  // Tentukan effectiveBaseBarPlusPlus & publicBarNett berdasarkan mode Forward / Reverse
+  let isReverseReady = true;
+  let effectiveBaseBarPlusPlus = Math.max(
+    0,
+    Math.round(Number.isFinite(input.baseBarPlusPlus) ? input.baseBarPlusPlus : 0)
+  );
+  let publicBarNett = roundCurrency(
+    effectiveBaseBarPlusPlus * taxMultiplier,
+    input.roundingMode
+  );
+
+  const activeFactor = getScenarioFactor(input.activeScenario);
+  const activeCommPct = getScenarioCommissionPct(input.activeScenario);
+
+  if (input.calcMode === 'reverse-guest') {
+    const targetGuest = Number.isFinite(input.targetGuestDisplay)
+      ? input.targetGuestDisplay
+      : 0;
+    if (targetGuest <= 0) {
+      isReverseReady = false;
+      statusMessage = 'Target Harga Tampil Tamu (Nett) harus lebih besar dari Rp0.';
+    } else if (activeFactor <= 0.01) {
+      isReverseReady = false;
+      statusMessage = 'Kombinasi diskon promo terlalu besar sehingga Reverse Markup tidak dapat dihitung.';
+    } else {
+      const rawPublicBar = targetGuest / activeFactor;
+      publicBarNett = roundCurrency(rawPublicBar, input.roundingMode);
+      effectiveBaseBarPlusPlus =
+        input.roundingMode === 'none'
+          ? Math.round(rawPublicBar / taxMultiplier)
+          : Math.round(publicBarNett / taxMultiplier);
+    }
+  } else if (input.calcMode === 'reverse-net') {
+    const targetNet = Number.isFinite(input.targetNetReceive)
+      ? input.targetNetReceive
+      : 0;
+    if (targetNet <= 0) {
+      isReverseReady = false;
+      statusMessage = 'Target Final Net Receive (Nett) harus lebih besar dari Rp0.';
+    } else if (activeCommPct === null) {
+      isReverseReady = false;
+      if (!statusMessage) {
+        statusMessage =
+          input.activeScenario === 'booster-stacked'
+            ? 'Masukkan Komisi Dasar OTA (%) dan Tambahan Booster (%) untuk menghitung Reverse Markup dari Target Net Receive.'
+            : 'Masukkan Komisi Dasar OTA (%) terlebih dahulu untuk menghitung Reverse Markup dari Target Net Receive.';
+      }
+    } else if (activeFactor <= 0.01) {
+      isReverseReady = false;
+      statusMessage = 'Kombinasi diskon promo terlalu besar sehingga Reverse Markup tidak dapat dihitung.';
+    } else {
+      const requiredGuestRaw = targetNet / (1 - activeCommPct / 100);
+      const rawPublicBar = requiredGuestRaw / activeFactor;
+      publicBarNett = roundCurrency(rawPublicBar, input.roundingMode);
+      effectiveBaseBarPlusPlus =
+        input.roundingMode === 'none'
+          ? Math.round(rawPublicBar / taxMultiplier)
+          : Math.round(publicBarNett / taxMultiplier);
+    }
+  }
+
+  const publicBarTaxServiceRp = Math.max(0, publicBarNett - effectiveBaseBarPlusPlus);
+
+  const evaluateFloor = (
+    finalNet: number | null
+  ): { diffRp: number | null; status: NetReceiveScenarioRow['floorStatus'] } => {
+    if (finalNet === null) return { diffRp: null, status: 'incomplete' };
+    if (floorRateNett === null) return { diffRp: null, status: 'no-floor' };
+    const diffRp = finalNet - floorRateNett;
+    return { diffRp, status: diffRp >= 0 ? 'safe' : 'below-floor' };
+  };
+
+  // Hitung Direct Website dengan jaminan TIDAK PERNAH lebih mahal dari Public BAR OTA
+  const computeDirectGuestPrice = (pubBar: number): number => {
+    if (pubBar <= 0) return 0;
+    const raw = pubBar * (1 - clampedDirectDiscount / 100);
+    const rounded = roundCurrency(raw, input.roundingMode);
+    if (rounded >= pubBar) {
+      if (input.roundingMode === '5000') return Math.max(0, pubBar - 5000);
+      if (input.roundingMode === '1000') return Math.max(0, pubBar - 1000);
+      return Math.max(0, Math.floor(raw));
+    }
+    return rounded;
+  };
+
+  const buildScenarioRow = (config: {
+    id: NetReceiveScenarioRow['id'];
+    label: string;
+    shortLabel: string;
+    isDirect: boolean;
+    solidColor: string;
+    promoSummary: string;
+    effectiveDiscountPct: number;
+    guestDisplayNett: number;
+    commissionPct: number | null;
+  }): NetReceiveScenarioRow => {
+    if (config.commissionPct === null) {
+      return {
+        ...config,
+        commissionRp: null,
+        finalNetReceiveNett: null,
+        taxServicePayableRp: null,
+        trueRoomRevenuePlusPlus: null,
+        effectiveYieldPct: null,
+        floorDiffRp: null,
+        floorStatus: 'incomplete',
+      };
+    }
+
+    const commissionRp = config.isDirect
+      ? 0
+      : Math.round(config.guestDisplayNett * (config.commissionPct / 100));
+    const finalNetReceiveNett = config.guestDisplayNett - commissionRp;
+    const trueRoomRevenuePlusPlus = Math.round(finalNetReceiveNett / taxMultiplier);
+    const taxServicePayableRp = finalNetReceiveNett - trueRoomRevenuePlusPlus;
+    const effectiveYieldPct =
+      publicBarNett > 0 ? (finalNetReceiveNett / publicBarNett) * 100 : 0;
+    const floorEval = evaluateFloor(finalNetReceiveNett);
+
+    return {
+      ...config,
+      commissionRp,
+      finalNetReceiveNett,
+      taxServicePayableRp,
+      trueRoomRevenuePlusPlus,
+      effectiveYieldPct,
+      floorDiffRp: floorEval.diffRp,
+      floorStatus: floorEval.status,
+    };
+  };
+
+  const directGuest = computeDirectGuestPrice(publicBarNett);
+  const directActualDiscountPct =
+    publicBarNett > 0 ? ((publicBarNett - directGuest) / publicBarNett) * 100 : clampedDirectDiscount;
+
+  const scenarios: NetReceiveScenarioRow[] = [
+    buildScenarioRow({
+      id: 'direct',
+      label: `Direct Website (Diskon -${clampedDirectDiscount}%)`,
+      shortLabel: 'Direct Web',
+      isDirect: true,
+      solidColor: '#059669',
+      promoSummary: `Diskon Direct ${clampedDirectDiscount}%`,
+      effectiveDiscountPct: directActualDiscountPct,
+      guestDisplayNett: directGuest,
+      commissionPct: 0,
+    }),
+    buildScenarioRow({
+      id: 'normal',
+      label: 'OTA BAR Normal (Tanpa Promo)',
+      shortLabel: 'OTA Normal',
+      isDirect: false,
+      solidColor: '#2563EB',
+      promoSummary: 'Tanpa Promo (0%)',
+      effectiveDiscountPct: 0,
+      guestDisplayNett: publicBarNett,
+      commissionPct: baseComm,
+    }),
+    buildScenarioRow({
+      id: 'single',
+      label: 'OTA Single Promo (Promo 1)',
+      shortLabel: 'Single Promo',
+      isDirect: false,
+      solidColor: '#0284C7',
+      promoSummary: promo1Pct > 0 ? `Promo 1 (${formatPct(promo1Pct)})` : 'Promo 1 (0%)',
+      effectiveDiscountPct: promo1Pct,
+      guestDisplayNett: roundCurrency(publicBarNett * singleFactor, input.roundingMode),
+      commissionPct: baseComm,
+    }),
+    buildScenarioRow({
+      id: 'stacked',
+      label: 'OTA Stacked Promo (Promo 1 × 2 × 3)',
+      shortLabel: 'Stacked Promo',
+      isDirect: false,
+      solidColor: '#EA580C',
+      promoSummary: `Multiplikatif (${formatPct(effectiveStackingDiscountPct)})`,
+      effectiveDiscountPct: effectiveStackingDiscountPct,
+      guestDisplayNett: roundCurrency(publicBarNett * stackedFactor, input.roundingMode),
+      commissionPct: baseComm,
+    }),
+    buildScenarioRow({
+      id: 'booster-stacked',
+      label: 'OTA Booster + Stacked Promo',
+      shortLabel: 'Booster + Stack',
+      isDirect: false,
+      solidColor: '#B91C1C',
+      promoSummary:
+        boosterAddon !== null
+          ? `Stacked + Booster (+${formatPct(boosterAddon)})`
+          : 'Stacked + Booster (Input %)',
+      effectiveDiscountPct: effectiveStackingDiscountPct,
+      guestDisplayNett: roundCurrency(publicBarNett * stackedFactor, input.roundingMode),
+      commissionPct: boosterEffectiveCommissionPct,
+    }),
+  ];
+
+  const highlightedScenario =
+    scenarios.find((s) => s.id === input.activeScenario) ?? scenarios[3];
+
+  // Kalkulator Multi-Tipe Kamar (berdasarkan skenario aktif yang dipilih)
+  const roomRows: NetReceiveRoomRow[] = rooms.map((room) => {
+    const safeBase = Math.max(0, Math.round(room.baseBarPlusPlus));
+    const roomPublicBar = roundCurrency(safeBase * taxMultiplier, input.roundingMode);
+    const roomGuestDisplay = roundCurrency(
+      roomPublicBar * activeFactor,
+      input.roundingMode
+    );
+
+    if (activeCommPct === null) {
+      return {
+        id: room.id,
+        code: room.code,
+        name: room.name,
+        baseBarPlusPlus: safeBase,
+        publicBarNett: roomPublicBar,
+        guestDisplayNett: roomGuestDisplay,
+        commissionRp: null,
+        finalNetReceiveNett: null,
+        trueRoomRevenuePlusPlus: null,
+        effectiveYieldPct: null,
+        floorStatus: 'incomplete',
+      };
+    }
+
+    const roomCommRp = Math.round(roomGuestDisplay * (activeCommPct / 100));
+    const roomFinalNet = roomGuestDisplay - roomCommRp;
+    const roomTrueRev = Math.round(roomFinalNet / taxMultiplier);
+    const roomYieldPct =
+      roomPublicBar > 0 ? (roomFinalNet / roomPublicBar) * 100 : 0;
+    const roomFloor = evaluateFloor(roomFinalNet);
+
+    return {
+      id: room.id,
+      code: room.code,
+      name: room.name,
+      baseBarPlusPlus: safeBase,
+      publicBarNett: roomPublicBar,
+      guestDisplayNett: roomGuestDisplay,
+      commissionRp: roomCommRp,
+      finalNetReceiveNett: roomFinalNet,
+      trueRoomRevenuePlusPlus: roomTrueRev,
+      effectiveYieldPct: roomYieldPct,
+      floorStatus: roomFloor.status,
+    };
+  });
+
+  // Baris Rata-Rata Portfolio seluruh tipe kamar
+  let portfolioAverage: NetReceiveRoomRow | null = null;
+  if (roomRows.length > 0) {
+    const count = roomRows.length;
+    const avgBase = Math.round(
+      roomRows.reduce((s, r) => s + r.baseBarPlusPlus, 0) / count
+    );
+    const avgPublic = Math.round(
+      roomRows.reduce((s, r) => s + r.publicBarNett, 0) / count
+    );
+    const avgGuest = Math.round(
+      roomRows.reduce((s, r) => s + r.guestDisplayNett, 0) / count
+    );
+    const allHaveNet = roomRows.every((r) => r.finalNetReceiveNett !== null);
+
+    if (allHaveNet) {
+      const avgComm = Math.round(
+        roomRows.reduce((s, r) => s + (r.commissionRp ?? 0), 0) / count
+      );
+      const avgNet = Math.round(
+        roomRows.reduce((s, r) => s + (r.finalNetReceiveNett ?? 0), 0) / count
+      );
+      const avgTrueRev = Math.round(
+        roomRows.reduce((s, r) => s + (r.trueRoomRevenuePlusPlus ?? 0), 0) / count
+      );
+      const avgYield = avgPublic > 0 ? (avgNet / avgPublic) * 100 : 0;
+      const avgFloor = evaluateFloor(avgNet);
+
+      portfolioAverage = {
+        id: 'portfolio-avg',
+        code: 'AVG',
+        name: 'Rata-Rata Portfolio',
+        baseBarPlusPlus: avgBase,
+        publicBarNett: avgPublic,
+        guestDisplayNett: avgGuest,
+        commissionRp: avgComm,
+        finalNetReceiveNett: avgNet,
+        trueRoomRevenuePlusPlus: avgTrueRev,
+        effectiveYieldPct: avgYield,
+        floorStatus: avgFloor.status,
+      };
+    } else {
+      portfolioAverage = {
+        id: 'portfolio-avg',
+        code: 'AVG',
+        name: 'Rata-Rata Portfolio',
+        baseBarPlusPlus: avgBase,
+        publicBarNett: avgPublic,
+        guestDisplayNett: avgGuest,
+        commissionRp: null,
+        finalNetReceiveNett: null,
+        trueRoomRevenuePlusPlus: null,
+        effectiveYieldPct: null,
+        floorStatus: 'incomplete',
+      };
+    }
+  }
+
+  // Susun jejak audit rumus terbuka untuk verifikasi manual tim E-Commerce & Finance
+  const auditSteps: Array<{ step: string; formula: string; result: string }> = [
+    {
+      step: '1. Pajak & Service (Aditif)',
+      formula: `SC ${formatPct(serviceChargePct)} + PB1 ${formatPct(pb1TaxPct)} = ${formatPct(totalTaxServicePct)} (× ${taxMultiplier.toFixed(2).replace('.', ',')})`,
+      result: `${formatIDR(effectiveBaseBarPlusPlus)} → ${formatIDR(publicBarNett)}`,
+    },
+    {
+      step: '2. Promo Stacking Multiplikatif',
+      formula: `(1 - ${promo1Pct}%) × (1 - ${promo2Pct}%) × (1 - ${promo3Pct}%) = ${stackedFactor.toFixed(5).replace('.', ',')} (Diskon ${formatPct(effectiveStackingDiscountPct)})`,
+      result: formatIDR(highlightedScenario.guestDisplayNett),
+    },
+    {
+      step: `3. Potongan Komisi (${highlightedScenario.shortLabel})`,
+      formula:
+        highlightedScenario.commissionPct !== null
+          ? `${formatIDR(highlightedScenario.guestDisplayNett)} × ${formatPct(highlightedScenario.commissionPct)}`
+          : 'Menunggu input persentase komisi OTA',
+      result:
+        highlightedScenario.commissionRp !== null
+          ? `-${formatIDR(highlightedScenario.commissionRp)}`
+          : '—',
+    },
+    {
+      step: '4. Final Net Receive & True Revenue (++)',
+      formula:
+        highlightedScenario.finalNetReceiveNett !== null
+          ? `${formatIDR(highlightedScenario.finalNetReceiveNett)} ÷ ${taxMultiplier.toFixed(2).replace('.', ',')} (Kewajiban Pajak: ${formatIDR(highlightedScenario.taxServicePayableRp)})`
+          : 'Menunggu input persentase komisi OTA',
+      result:
+        highlightedScenario.trueRoomRevenuePlusPlus !== null
+          ? formatIDR(highlightedScenario.trueRoomRevenuePlusPlus)
+          : '—',
+    },
+  ];
+
+  if (input.calcMode === 'reverse-guest') {
+    auditSteps.unshift({
+      step: '0. Reverse Markup (Target Harga Tamu)',
+      formula: `${formatIDR(input.targetGuestDisplay)} ÷ ${activeFactor.toFixed(5).replace('.', ',')} ÷ ${taxMultiplier.toFixed(2).replace('.', ',')}`,
+      result: `Base BAR ++ ${formatIDR(effectiveBaseBarPlusPlus)}`,
+    });
+  } else if (input.calcMode === 'reverse-net') {
+    auditSteps.unshift({
+      step: '0. Reverse Markup (Target Net Receive)',
+      formula:
+        activeCommPct !== null
+          ? `${formatIDR(input.targetNetReceive)} ÷ (1 - ${formatPct(activeCommPct)}) ÷ ${activeFactor.toFixed(5).replace('.', ',')} ÷ ${taxMultiplier.toFixed(2).replace('.', ',')}`
+          : 'Menunggu input komisi OTA',
+      result:
+        isReverseReady
+          ? `Base BAR ++ ${formatIDR(effectiveBaseBarPlusPlus)}`
+          : '—',
+    });
+  }
+
+  return {
+    calcMode: input.calcMode,
+    activeScenario: input.activeScenario,
+    isReverseReady,
+    statusMessage,
+    totalTaxServicePct,
+    taxMultiplier,
+    stackedFactor,
+    effectiveStackingDiscountPct,
+    effectiveBaseBarPlusPlus,
+    publicBarTaxServiceRp,
+    publicBarNett,
+    boosterEffectiveCommissionPct,
+    highlightedScenario,
+    scenarios,
+    roomRows,
+    portfolioAverage,
+    auditSteps,
+  };
+}
+

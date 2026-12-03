@@ -1,0 +1,344 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // PILLAR 0: GLOBAL SAFETY NET (Default-Deny Catch-All)
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // PHASE 3: HARDENED GLOBAL PRIMITIVES
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Pillar 1 (Master Gate): Verify parent /users/{userId} anchor exists & belongs to caller.
+    // NEVER call this inside allow list blocks (Cost-Optimization Clause).
+    function hasValidParentUser(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) &&
+             get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidRoundingMode(val) {
+      return val is string && (val == 'none' || val == '1000' || val == '5000');
+    }
+
+    function isValidScenarioStatus(val) {
+      return val is string && (val == 'draft' || val == 'approved' || val == 'archived');
+    }
+
+    function isValidMarketInputMap(m) {
+      return m is map &&
+             m.keys().hasAll([
+               'cpor', 'dailyFixedCost', 'totalAvailableRooms', 'targetMarginPct',
+               'competitors', 'marketOccupancyPct', 'season', 'dayType',
+               'segment', 'localEvent', 'bookingPace', 'marketDemandAdjustmentPct',
+               'directSharePct'
+             ]) &&
+             m.keys().hasOnly([
+               'cpor', 'dailyFixedCost', 'totalAvailableRooms', 'targetMarginPct',
+               'competitors', 'marketOccupancyPct', 'season', 'dayType',
+               'segment', 'localEvent', 'bookingPace', 'marketDemandAdjustmentPct',
+               'directSharePct'
+             ]) &&
+             (m.cpor == null || (m.cpor is number && m.cpor >= 0 && m.cpor <= 20000000)) &&
+             (m.dailyFixedCost == null || (m.dailyFixedCost is number && m.dailyFixedCost >= 0 && m.dailyFixedCost <= 1000000000)) &&
+             (m.totalAvailableRooms == null || (m.totalAvailableRooms is int && m.totalAvailableRooms >= 1 && m.totalAvailableRooms <= 5000)) &&
+             (m.targetMarginPct == null || (m.targetMarginPct is number && m.targetMarginPct >= 0 && m.targetMarginPct <= 85)) &&
+             m.competitors is list && m.competitors.size() <= 15 &&
+             (m.competitors.size() == 0 || m.competitors[0] is map) &&
+             (m.marketOccupancyPct == null || (m.marketOccupancyPct is number && m.marketOccupancyPct >= 1 && m.marketOccupancyPct <= 100)) &&
+             m.season is string && m.season.size() >= 1 && m.season.size() <= 20 &&
+             (m.season == 'low' || m.season == 'shoulder' || m.season == 'high' || m.season == 'peak') &&
+             m.dayType is string && m.dayType.size() >= 1 && m.dayType.size() <= 20 &&
+             (m.dayType == 'weekday' || m.dayType == 'weekend') &&
+             m.segment is string && m.segment.size() >= 1 && m.segment.size() <= 20 &&
+             (m.segment == 'mice' || m.segment == 'government' || m.segment == 'corporate' || m.segment == 'leisure') &&
+             m.localEvent is string && m.localEvent.size() >= 1 && m.localEvent.size() <= 20 &&
+             (m.localEvent == 'none' || m.localEvent == 'moderate' || m.localEvent == 'major') &&
+             m.bookingPace is string && m.bookingPace.size() >= 1 && m.bookingPace.size() <= 20 &&
+             (m.bookingPace == 'slow' || m.bookingPace == 'normal' || m.bookingPace == 'surging') &&
+             m.marketDemandAdjustmentPct is number && m.marketDemandAdjustmentPct >= -25 && m.marketDemandAdjustmentPct <= 50 &&
+             m.directSharePct is number && m.directSharePct >= 0 && m.directSharePct <= 100;
+    }
+
+    // =========================================================================
+    // PILLAR 2: VALIDATION BLUEPRINTS (Anti-Update-Gap)
+    // =========================================================================
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['ownerId', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['ownerId', 'createdAt', 'updatedAt']) &&
+             isValidId(data.ownerId) &&
+             data.ownerId == request.auth.uid &&
+             data.ownerId == userId &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'displayName', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['ownerId', 'email', 'displayName', 'createdAt', 'updatedAt']) &&
+             isValidId(data.ownerId) &&
+             data.ownerId == request.auth.uid &&
+             data.ownerId == userId &&
+             data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+             data.email == request.auth.token.email &&
+             data.displayName is string && data.displayName.size() <= 120 &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidPricingWorkspace(data, userId) {
+      return data.keys().hasAll([
+               'ownerId', 'selectedRoomId', 'occupancyPct', 'publishRate',
+               'directDiscountPct', 'roundingMode', 'roomTypes', 'otaChannels',
+               'marketInput', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'ownerId', 'selectedRoomId', 'occupancyPct', 'publishRate',
+               'directDiscountPct', 'roundingMode', 'roomTypes', 'otaChannels',
+               'marketInput', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidId(data.ownerId) &&
+             data.ownerId == request.auth.uid &&
+             data.ownerId == userId &&
+             data.selectedRoomId is string && data.selectedRoomId.size() >= 1 && data.selectedRoomId.size() <= 64 &&
+             data.selectedRoomId.matches('^[a-zA-Z0-9_\\-]+$') &&
+             data.occupancyPct is number && data.occupancyPct >= 0 && data.occupancyPct <= 100 &&
+             data.publishRate is number && data.publishRate >= 10000 && data.publishRate <= 50000000 &&
+             data.directDiscountPct is number && data.directDiscountPct >= 5 && data.directDiscountPct <= 10 &&
+             isValidRoundingMode(data.roundingMode) &&
+             // Pillar 5: Total Array Guarding (bounded size + first element type validation)
+             data.roomTypes is list && data.roomTypes.size() >= 1 && data.roomTypes.size() <= 20 &&
+             data.roomTypes[0] is map &&
+             data.otaChannels is list && data.otaChannels.size() <= 20 &&
+             (data.otaChannels.size() == 0 || data.otaChannels[0] is map) &&
+             isValidMarketInputMap(data.marketInput) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidSnapshotPayloadMap(p) {
+      return p is map &&
+             p.keys().hasAll(['selectedRoomId', 'roomTypes', 'otaChannels', 'marketInput']) &&
+             p.keys().hasOnly(['selectedRoomId', 'roomTypes', 'otaChannels', 'marketInput']) &&
+             p.selectedRoomId is string && p.selectedRoomId.size() >= 1 && p.selectedRoomId.size() <= 64 &&
+             p.selectedRoomId.matches('^[a-zA-Z0-9_\\-]+$') &&
+             p.roomTypes is list && p.roomTypes.size() >= 1 && p.roomTypes.size() <= 20 &&
+             p.roomTypes[0] is map &&
+             p.otaChannels is list && p.otaChannels.size() <= 20 &&
+             (p.otaChannels.size() == 0 || p.otaChannels[0] is map) &&
+             isValidMarketInputMap(p.marketInput);
+    }
+
+    function isValidPricingScenario(data, userId) {
+      return data.keys().hasAll([
+               'ownerId', 'title', 'notes', 'roomName', 'roomCode',
+               'baseRate', 'occupancyPct', 'activeTierLabel', 'barRate',
+               'publishRate', 'directWebRate', 'directDiscountPct', 'roundingMode',
+               'appliedDemandAdjustmentPct', 'status', 'snapshotPayload',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'ownerId', 'title', 'notes', 'roomName', 'roomCode',
+               'baseRate', 'occupancyPct', 'activeTierLabel', 'barRate',
+               'publishRate', 'directWebRate', 'directDiscountPct', 'roundingMode',
+               'appliedDemandAdjustmentPct', 'status', 'snapshotPayload',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isValidId(data.ownerId) &&
+             data.ownerId == request.auth.uid &&
+             data.ownerId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             data.notes is string && data.notes.size() <= 500 &&
+             data.roomName is string && data.roomName.size() >= 1 && data.roomName.size() <= 80 &&
+             data.roomCode is string && data.roomCode.size() >= 1 && data.roomCode.size() <= 10 &&
+             data.roomCode.matches('^[a-zA-Z0-9_\\-]+$') &&
+             data.baseRate is number && data.baseRate >= 10000 && data.baseRate <= 50000000 &&
+             data.occupancyPct is number && data.occupancyPct >= 0 && data.occupancyPct <= 100 &&
+             data.activeTierLabel is string && data.activeTierLabel.size() >= 1 && data.activeTierLabel.size() <= 20 &&
+             data.barRate is number && data.barRate >= 10000 && data.barRate <= 500000000 &&
+             data.publishRate is number && data.publishRate >= 10000 && data.publishRate <= 500000000 &&
+             data.directWebRate is number && data.directWebRate >= 10000 && data.directWebRate <= data.publishRate &&
+             data.directDiscountPct is number && data.directDiscountPct >= 5 && data.directDiscountPct <= 10 &&
+             isValidRoundingMode(data.roundingMode) &&
+             data.appliedDemandAdjustmentPct is number && data.appliedDemandAdjustmentPct >= -25 && data.appliedDemandAdjustmentPct <= 50 &&
+             isValidScenarioStatus(data.status) &&
+             isValidSnapshotPayloadMap(data.snapshotPayload) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // COLLECTION 1: /users/{userId} (Master Ownership Anchor — Zero PII)
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserAccount(incoming(), userId) &&
+                       incoming().createdAt == request.time &&
+                       incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserAccount(incoming(), userId) &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt == request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']);
+
+      allow delete: if false;
+
+      // =======================================================================
+      // COLLECTION 2: /users/{userId}/private/{docId} (PII Isolation)
+      // =======================================================================
+      match /private/{docId} {
+        allow get: if isOwner(userId) &&
+                      isValidId(userId) &&
+                      docId == 'profile' &&
+                      hasValidParentUser(userId);
+        allow list: if false;
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         docId == 'profile' &&
+                         isValidUserPrivateProfile(incoming(), userId) &&
+                         incoming().createdAt == request.time &&
+                         incoming().updatedAt == request.time &&
+                         hasValidParentUser(userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         docId == 'profile' &&
+                         isValidUserPrivateProfile(incoming(), userId) &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt == request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt']) &&
+                         hasValidParentUser(userId);
+
+        allow delete: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         docId == 'profile' &&
+                         hasValidParentUser(userId);
+      }
+
+      // =======================================================================
+      // COLLECTION 3: /users/{userId}/workspaces/{workspaceId}
+      // =======================================================================
+      match /workspaces/{workspaceId} {
+        allow get: if isOwner(userId) &&
+                      isValidId(userId) &&
+                      isValidId(workspaceId) &&
+                      hasValidParentUser(userId);
+        allow list: if false;
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(workspaceId) &&
+                         isValidPricingWorkspace(incoming(), userId) &&
+                         incoming().createdAt == request.time &&
+                         incoming().updatedAt == request.time &&
+                         hasValidParentUser(userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(workspaceId) &&
+                         isValidPricingWorkspace(incoming(), userId) &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt == request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'selectedRoomId', 'occupancyPct', 'publishRate',
+                           'directDiscountPct', 'roundingMode', 'roomTypes',
+                           'otaChannels', 'marketInput', 'updatedAt'
+                         ]) &&
+                         hasValidParentUser(userId);
+
+        allow delete: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(workspaceId) &&
+                         hasValidParentUser(userId);
+      }
+
+      // =======================================================================
+      // COLLECTION 4: /users/{userId}/scenarios/{scenarioId}
+      // =======================================================================
+      match /scenarios/{scenarioId} {
+        allow get: if isOwner(userId) &&
+                      isValidId(userId) &&
+                      isValidId(scenarioId) &&
+                      hasValidParentUser(userId);
+
+        // Pillar 8: Secure List Query without get()/exists() (Cost-Optimization Clause)
+        allow list: if isOwner(userId) &&
+                       existing().ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(scenarioId) &&
+                         isValidPricingScenario(incoming(), userId) &&
+                         incoming().status == 'draft' &&
+                         incoming().createdAt == request.time &&
+                         incoming().updatedAt == request.time &&
+                         hasValidParentUser(userId);
+
+        // Pillar 4 & Phase 4 #5/#6: Action-Based Update + Terminal State Locking ('archived')
+        allow update: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(scenarioId) &&
+                         isValidPricingScenario(incoming(), userId) &&
+                         existing().status != 'archived' &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt == request.time &&
+                         (
+                           // Action 1: Edit metadata (title & notes) while not archived
+                           incoming().diff(existing()).affectedKeys().hasOnly(['title', 'notes', 'updatedAt']) ||
+                           // Action 2: Transition lifecycle status (draft -> approved, draft/approved -> archived)
+                           (
+                             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+                             (
+                               (existing().status == 'draft' && (incoming().status == 'approved' || incoming().status == 'archived')) ||
+                               (existing().status == 'approved' && incoming().status == 'archived')
+                             )
+                           )
+                         ) &&
+                         hasValidParentUser(userId);
+
+        allow delete: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(scenarioId) &&
+                         hasValidParentUser(userId);
+      }
+    }
+  }
+}
